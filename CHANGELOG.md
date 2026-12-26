@@ -18,6 +18,19 @@ that is named but not yet published carries `Unreleased` in place of its date.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-26
+
+The build is that of 0.4.0: runs and evaluations of 0.4.0 stay valid, compare with
+those of 0.4.1 and can be submitted with it as they are.
+
+### Fixed
+
+- **`werkbank submit` takes the raw data of three Full passes.** The archive with raw
+  data was larger than 64 MiB, so raw data, and with it the leaderboard, was not
+  offered. Such an archive now holds each run's `run.tar` compressed with xz;
+  smaller archives are built as before
+  ([the archive](docs/SUBMISSION.md#the-archive)).
+
 ## [0.4.0] - 2026-11-24
 
 These changes alter the harness digest: runs of 0.3.1 and runs of 0.4.0 are never

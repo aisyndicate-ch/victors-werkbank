@@ -573,6 +573,25 @@ def _prepare(
     if len(without) > archive.MAX_BODY_BYTES:
         raise contents.Refusal("The submission is larger than 64 MiB.")
     with_raw: bytes | None = None
+    packed = False
+
+    def raw_body(listed: list[tuple[str, bytes]]) -> bytes | None:
+        """The body of `listed`, raw data included: with the run archives as
+        they are where that fits, otherwise, and from then on, with them
+        packed; None where that does not fit either. Only the packed form is
+        read back before it is offered."""
+        nonlocal packed
+        if not packed:
+            whole = archive.build(listed)
+            if len(whole) <= archive.MAX_BODY_BYTES:
+                return whole
+            packed = True
+            del whole  # its memory is free while the run archives are packed
+        body = archive.build_packed(listed)
+        if body is None or len(body) > archive.MAX_BODY_BYTES:
+            return None
+        return body
+
     if full is not None:
         if raw_found:
             dropped = "\n".join(
@@ -583,13 +602,15 @@ def _prepare(
             )
         else:
             try:
-                with_raw = archive.build(full)
+                with_raw = raw_body(full)
             except archive.ArchiveError:
                 dropped = "the raw data would exceed the archive limits"
             else:
-                if len(with_raw) > archive.MAX_BODY_BYTES:
-                    with_raw = None
+                if with_raw is None:
                     dropped = "the archive with raw data would be larger than 64 MiB"
+                elif packed and not archive.holds(with_raw, full):
+                    with_raw = None
+                    dropped = "the archive with raw data did not read back unchanged"
 
     def published(
         display_name: str | None,
@@ -601,9 +622,11 @@ def _prepare(
         if envelope_found:
             return None, envelope_found
         try:
-            body = archive.build(named)
+            body = raw_body(named)
         except archive.ArchiveError:
             return None, []
-        return (body if len(body) <= archive.MAX_BODY_BYTES else None), []
+        if body is None or (packed and not archive.holds(body, named)):
+            return None, []
+        return body, []
 
     return found, always, raw, without, with_raw, dropped, published

@@ -354,8 +354,17 @@ raw/<run_id>/run.tar            only with raw data: the export archive of the ru
   modification time 0. The gzip header has modification time 0 and no file name.
 - Limits: the compressed archive is at most 64 MiB (67,108,864 bytes); it has at
   most 10,000 members, whose bytes total at most 2 GiB (2,147,483,648) unpacked.
-  The command builds nothing larger. An archive with raw data over 64 MiB is
-  offered without raw data.
+  The command sends or writes nothing larger. An archive with raw data over 64 MiB is
+  built again with each `run.tar` compressed with xz, as
+  `raw/<run_id>/run.tar.xz`; `xz -d` gives back the same `run.tar`. Everything
+  else stays the same: `submission.json` still lists `run.tar` with its own size
+  and SHA-256, and the unpacked limit counts it unpacked. Only the size decides:
+  three passes of the Full set, for example, can need it. If that is over 64 MiB
+  too, raw data is not offered.
+- The command reads every archive with a `run.tar.xz` back and compares each file
+  before it uses the archive. If one differs, raw data is not offered. If you agree
+  to the leaderboard, the archive is built again with your answers; if it is too
+  large or a file differs then, nothing is sent or written.
 
 ## The envelope
 

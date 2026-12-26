@@ -12,6 +12,7 @@ import hashlib
 import html
 import io
 import json
+import lzma
 import os
 import platform
 import re
@@ -23,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import tracemalloc
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -281,6 +283,238 @@ class Archive(unittest.TestCase):
                 archive.read(archive.compress(tar_of(entries)))
         valid = archive.compress(tar_of([envelope, ({"name": "result/x"}, b"x")]))
         self.assertEqual(len(archive.read(valid)), 2)
+
+
+class PackedArchive(unittest.TestCase):
+    """The form of an archive that would be too large with its run archives
+    as they are: each `run.tar` stored xz-compressed, the same members read."""
+
+    RUNS = ("raw/a/run.tar", "raw/b/run.tar")
+
+    @classmethod
+    def setUpClass(cls):
+        # Repeats further apart than gzip looks back, as the package's copies
+        # in a run's task folders are.
+        block = b"".join(hashlib.sha256(b"%d" % n).digest() for n in range(8192))
+        cls.listed = members(
+            [
+                ("raw/a/export.json", b"{}\n"),
+                (cls.RUNS[0], block * 8),
+                ("raw/b/export.json", b"{}\n"),
+                (cls.RUNS[1], block * 8 + b"x"),
+            ]
+        )
+        cls.body = archive.build_packed(cls.listed)
+
+    @staticmethod
+    def stored(body):
+        with tarfile.open(fileobj=io.BytesIO(gzip.decompress(body))) as tar:
+            return [(info.name, tar.extractfile(info).read()) for info in tar]
+
+    @staticmethod
+    def packed(*entries):
+        """A body of the envelope and `entries` as they are given."""
+        return archive.build([(archive.ENVELOPE, b"{}\n"), *entries])
+
+    def test_the_reader_gives_back_the_same_members(self):
+        self.assertEqual(archive.read(self.body), self.listed)
+        self.assertEqual(archive.read(archive.build(self.listed)), self.listed)
+        self.assertLess(len(self.body) * 5, len(archive.build(self.listed)))
+        self.assertTrue(archive.holds(self.body, self.listed))
+        self.assertFalse(archive.holds(self.body, self.listed[:-1]))
+        self.assertFalse(archive.holds(self.body[:-1], self.listed))
+
+    def test_only_the_run_archives_are_stored_differently(self):
+        self.assertEqual(self.body[:10], archive.GZIP_HEADER)
+        self.assertEqual(
+            [
+                (name.removesuffix(".xz"), lzma.decompress(data))
+                if name in {f"{run}.xz" for run in self.RUNS}
+                else (name, data)
+                for name, data in self.stored(self.body)
+            ],
+            self.listed,
+        )
+        self.assertEqual(archive.build_packed(self.listed), self.body)
+        self.assertEqual(archive.build_packed(members()), archive.build(members()))
+
+    def test_the_limits_count_the_run_archives_unpacked(self):
+        total = sum(len(data) for _, data in self.listed)
+        self.assertEqual(archive.read(self.body, max_unpacked=total), self.listed)
+        # The last run archive, then the first, no longer fits.
+        for limit in (total - 1, len(self.listed[-1][1])):
+            with self.assertRaisesRegex(archive.ArchiveError, "2 GiB unpacked"):
+                archive.read(self.body, max_unpacked=limit)
+        with mock.patch.object(archive, "MAX_UNPACKED_BYTES", total - 1):
+            with self.assertRaisesRegex(archive.ArchiveError, "2 GiB unpacked"):
+                archive.build_packed(self.listed)
+        with self.assertRaisesRegex(archive.ArchiveError, "10,000"):
+            archive.read(self.body, max_members=len(self.listed) - 1)
+
+    def test_the_limit_is_exact_whatever_a_run_archive_packs_to(self):
+        noise = b"".join(hashlib.sha256(b"n%d" % n).digest() for n in range(4096))
+        listed = members([(self.RUNS[0], bytes(1_000_000)), (self.RUNS[1], noise)])
+        body = archive.build_packed(listed)
+        # The second run archive grows when it is packed.
+        packed = dict(self.stored(body))[f"{self.RUNS[1]}.xz"]
+        self.assertGreater(len(packed), len(noise))
+        total = sum(len(data) for _, data in listed)
+        self.assertEqual(archive.read(body, max_unpacked=total), listed)
+        self.assertTrue(archive.holds(body, listed, max_unpacked=total))
+        with self.assertRaisesRegex(archive.ArchiveError, "2 GiB unpacked"):
+            archive.read(body, max_unpacked=total - 1)
+        self.assertFalse(archive.holds(body, listed, max_unpacked=total - 1))
+
+    def test_the_comparison_judges_as_the_reader_does(self):
+        def judged(body, listed):
+            try:
+                expected = archive.read(body) == listed
+            except archive.ArchiveError:
+                expected = False
+            self.assertIs(archive.holds(body, listed), expected)
+            return expected
+
+        self.assertTrue(judged(self.body, self.listed))
+        self.assertTrue(judged(archive.build(self.listed), self.listed))
+        for at, (name, data) in enumerate(self.listed):
+            for other in (
+                (name, data + b"x"),
+                (name, data[:-1]),
+                (name, b"x" + data[1:]),
+                (name, data[:-1] + b"y"),
+                (name, b""),
+                (name + "x", data),
+            ):
+                changed = [*self.listed[:at], other, *self.listed[at + 1 :]]
+                with self.subTest(name, other=(other[0], len(other[1]))):
+                    self.assertFalse(judged(self.body, changed))
+                    if at and other[0] == name:
+                        self.assertFalse(
+                            judged(archive.build_packed(changed), self.listed)
+                        )
+            with self.subTest(name, missing=True):
+                missing = self.listed[:at] + self.listed[at + 1 :]
+                self.assertFalse(judged(self.body, missing))
+        for at in range(0, len(self.body), len(self.body) // 40):
+            forged = bytearray(self.body)
+            forged[at] ^= 1
+            with self.subTest(forged=at):
+                self.assertFalse(judged(bytes(forged), self.listed))
+        run = [(archive.ENVELOPE, b"{}\n"), ("raw/a/run.tar", b"run")]
+        for name, data in self.broken().items():
+            with self.subTest(name):
+                self.assertFalse(judged(self.packed(("raw/a/run.tar.xz", data)), run))
+
+    def test_a_run_archive_cut_anywhere_is_refused(self):
+        plain = b"run archive " * 20
+        whole = lzma.compress(plain)
+        for size in (1, 7, len(plain), 1_048_576):
+            with mock.patch.object(archive, "_PIECE", size):
+                pieces = list(archive._pieces(whole, len(plain)))
+                self.assertEqual(b"".join(pieces), plain)
+                self.assertLessEqual(max(map(len, pieces)), size)
+                for cut in range(len(whole)):
+                    with (
+                        self.subTest(size=size, cut=cut),
+                        self.assertRaises(archive.ArchiveError),
+                    ):
+                        list(archive._pieces(whole[:cut], len(plain)))
+
+    def test_the_comparison_takes_no_memory_for_the_size_of_a_run_archive(self):
+        run = dict(self.listed)[self.RUNS[0]]
+        for size in (8 << 20, 32 << 20):
+            listed = members([(self.RUNS[0], run * (size // len(run)))])
+            body = archive.build_packed(listed)
+            tracemalloc.start()
+            try:
+                self.assertTrue(archive.holds(body, listed))
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            # The decoder's dictionary, a piece and small change.
+            with self.subTest(size):
+                self.assertLess(peak, (16 << 20) + (8 << 20))
+
+    def test_a_bomb_is_never_unpacked_beyond_the_limit(self):
+        bomb = lzma.compress(bytes(200_000_000), preset=0)
+        body = self.packed(("raw/a/run.tar.xz", bomb), ("raw/b/run.tar.xz", bomb))
+        tracemalloc.start()
+        try:
+            with self.assertRaisesRegex(archive.ArchiveError, "2 GiB unpacked"):
+                archive.read(body, max_members=10, max_unpacked=1_000_000)
+            self.assertFalse(
+                archive.holds(
+                    body,
+                    [
+                        (archive.ENVELOPE, b"{}\n"),
+                        ("raw/a/run.tar", bytes(1_000_000)),
+                        ("raw/b/run.tar", b""),
+                    ],
+                    max_unpacked=1_000_000,
+                )
+            )
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLess(peak, 10_000_000)
+
+    @staticmethod
+    def broken():
+        """What is no exact xz stream of the run archive `run`, by its fault."""
+        good = lzma.compress(b"run")
+        wide = [{"id": lzma.FILTER_LZMA2, "preset": 0, "dict_size": 1 << 27}]
+        return {
+            "not xz": b"run",
+            "empty": b"",
+            "gzip": gzip.compress(b"run"),
+            "the older lzma format": lzma.compress(b"run", lzma.FORMAT_ALONE),
+            "truncated": good[:-1],
+            "changed": good[:-20] + bytes([good[-20] ^ 1]) + good[-19:],
+            "trailing bytes": good + b"\x00\x00\x00\x00",
+            "two streams": good + good,
+            "a dictionary beyond the memory limit": lzma.compress(
+                b"run", lzma.FORMAT_XZ, filters=wide
+            ),
+        }
+
+    def test_the_reader_refuses_a_run_archive_that_is_no_exact_xz_stream(self):
+        for name, data in self.broken().items():
+            with self.subTest(name), self.assertRaises(archive.ArchiveError):
+                archive.read(self.packed(("raw/a/run.tar.xz", data)))
+        good = lzma.compress(b"run")
+        self.assertEqual(
+            archive.read(self.packed(("raw/a/run.tar.xz", good)))[1:],
+            [("raw/a/run.tar", b"run")],
+        )
+
+    def test_the_reader_refuses_a_run_archive_twice_or_out_of_order(self):
+        good = lzma.compress(b"run")
+        cases = {
+            "both forms": [("raw/a/run.tar", b"run"), ("raw/a/run.tar.xz", good)],
+            "a name between": [("raw/a/run.tar.a", b""), ("raw/a/run.tar.xz", good)],
+        }
+        for name, entries in cases.items():
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(archive.ArchiveError, "sorted, distinct"),
+            ):
+                archive.read(self.packed(*entries))
+
+    def test_no_other_name_is_unpacked(self):
+        listed = [
+            ("raw/a/b/run.tar.xz", b"kept"),
+            ("raw/a/run.tar.xz.xz", b"kept"),
+            ("raw/a/xrun.tar.xz", b"kept"),
+            ("result/run.tar.xz", b"kept"),
+        ]
+        self.assertEqual(archive.read(self.packed(*listed))[1:], listed)
+
+    def test_a_python_without_xz_keeps_the_other_form(self):
+        with mock.patch.object(archive, "lzma", None):
+            self.assertIsNone(archive.build_packed(self.listed))
+            self.assertEqual(archive.read(archive.build(self.listed)), self.listed)
+            with self.assertRaisesRegex(archive.ArchiveError, "This Python"):
+                archive.read(self.body)
 
 
 class Envelope(unittest.TestCase):
@@ -2450,6 +2684,141 @@ class Flow(unittest.TestCase):
         self.assertNotIn(texts.INCLUDE_RAW, prompts)
         self.assertIn("larger than 64 MiB", output)
         self.assertFalse(envelope["consent"]["raw_data"])
+
+    # A limit between the two forms of the archive of `gold` with raw data:
+    # about 3.7 MB with its run archive as it is, 1.1 MB with it packed.
+    BETWEEN = 2_000_000
+
+    def submit_gold(self, address, *replies):
+        return self.submit(
+            [*QUESTION_REPLIES, *replies], sources=[self.f.gold], address=address
+        )
+
+    def test_raw_data_that_fits_is_sent_as_it_always_was(self):
+        with (
+            mock.patch.object(archive, "holds") as holds,
+            mock.patch.object(archive, "build_packed") as build_packed,
+            fake.serve() as (address, state),
+        ):
+            code, _, output = self.submit_gold(address, "y", "y", "Tester", "y")
+        self.assertEqual(code, 0, output)
+        # Neither packed nor read back.
+        holds.assert_not_called()
+        build_packed.assert_not_called()
+        body = state.requests[0].body
+        self.assertGreater(len(body), self.BETWEEN)
+        self.assertEqual(body, archive.build(archive.read(body)))
+
+    def test_raw_data_over_the_body_limit_is_sent_packed(self):
+        bodies = []
+        for limit in (archive.MAX_BODY_BYTES, self.BETWEEN):
+            with (
+                mock.patch.object(archive, "MAX_BODY_BYTES", limit),
+                fake.serve(fake.Receiver(limit=limit)) as (address, state),
+            ):
+                code, prompts, output = self.submit_gold(
+                    address, "y", "y", "Tester", "y"
+                )
+            self.assertEqual(code, 0, output)
+            self.assertIn(texts.INCLUDE_RAW, prompts)
+            self.assertIn("Received, receipt ", output)
+            (request,) = state.requests
+            self.assertEqual(
+                [pair for pair in request.headers if pair[0] != "Host"],
+                send.headers(request.body, identity.load(self.config)),
+            )
+            bodies.append(request.body)
+        plain, packed = bodies
+        self.assertLess(len(packed), self.BETWEEN)
+        names = [name for name, _ in PackedArchive.stored(packed)]
+        self.assertEqual([n for n in names if n.endswith("/run.tar")], [])
+        self.assertEqual(len([n for n in names if n.endswith("/run.tar.xz")]), 1)
+        # The same submission: the envelope and every file, byte for byte.
+        self.assertEqual(archive.read(packed), archive.read(plain))
+
+    def test_the_first_attempt_is_freed_before_the_packing(self):
+        build, build_packed, freed = archive.build, archive.build_packed, []
+
+        class Body(bytes):
+            def __del__(self):
+                freed.append(len(self))
+
+        def packing(listed):
+            self.assertEqual(len(freed), 1)
+            with mock.patch.object(archive, "build", build):
+                return build_packed(listed)
+
+        with (
+            mock.patch.object(archive, "MAX_BODY_BYTES", self.BETWEEN),
+            mock.patch.object(archive, "build", lambda listed: Body(build(listed))),
+            mock.patch.object(archive, "build_packed", packing),
+            fake.serve() as (address, state),
+        ):
+            code, _, output = self.submit_gold(address, "y", "n", "y")
+        self.assertEqual((code, len(state.requests)), (0, 1), output)
+
+    def test_a_display_name_that_exceeds_the_limit_packs_too(self):
+        with fake.serve() as (address, state):
+            self.submit_gold(address, "y", "n", "y")
+        limit = len(state.requests[0].body)
+        name = "Zq8 Xw3 Vk7 Jp5 Yh2 Gf9 Bn4 Rt6"
+        with (
+            mock.patch.object(archive, "MAX_BODY_BYTES", limit),
+            fake.serve() as (address, state),
+        ):
+            code, _, output = self.submit_gold(address, "y", "y", name, "y")
+            self.assertEqual(code, 0, output)
+            envelope, _ = self.sent(state)
+        self.assertEqual(envelope["leaderboard"]["display_name"], name)
+        self.assertLess(len(state.requests[0].body), self.BETWEEN)
+
+    def test_an_archive_that_does_not_read_back_is_never_offered(self):
+        def altered(data, limit):
+            yield lzma.decompress(data)[:-1] + b"x"
+
+        with (
+            mock.patch.object(archive, "MAX_BODY_BYTES", self.BETWEEN),
+            mock.patch.object(archive, "_pieces", altered),
+            fake.serve() as (address, state),
+        ):
+            code, prompts, output = self.submit_gold(address, "y")
+        self.assertEqual(code, 0, output)
+        self.assertNotIn(texts.INCLUDE_RAW, prompts)
+        self.assertIn("did not read back unchanged", output)
+        envelope, found = self.sent(state)
+        self.assertFalse(envelope["consent"]["raw_data"])
+        self.assertFalse([name for name in found if name.startswith("raw/")])
+
+    def test_a_named_archive_that_does_not_read_back_is_never_sent(self):
+        with (
+            mock.patch.object(archive, "MAX_BODY_BYTES", self.BETWEEN),
+            mock.patch.object(archive, "holds", side_effect=[True, False]) as holds,
+            fake.serve() as (address, state),
+        ):
+            code, _, output = self.submit_gold(address, "y", "y", "Tester", "y")
+        self.assertEqual((code, state.requests), (2, []), output)
+        self.assertEqual(holds.call_count, 2)
+        self.assertIn(texts.NOTHING_SENT, output)
+
+    def test_an_evaluation_of_an_earlier_patch_release_is_accepted(self):
+        path, page = self.scratch / "evaluation", self.scratch / "result"
+        with mock.patch.object(ev, "__version__", "0.0.1"):
+            ev.write_evaluation([self.f.gold], path, resamples=100)
+            werkbank_result.write(path, page)
+        with fake.serve() as (address, state):
+            code, _, output = self.submit(
+                [*QUESTION_REPLIES, "y", "n", "y"],
+                evaluation=path,
+                page=page,
+                sources=[self.f.gold],
+                address=address,
+            )
+            self.assertEqual(code, 0, output)
+            envelope, found = self.sent(state)
+        record = json.loads(found["evaluation/evaluation.json"])
+        self.assertEqual(record["evaluator"]["version"], "0.0.1")
+        self.assertEqual(envelope["werkbank"]["version"], __version__)
+        self.assertTrue(envelope["consent"]["raw_data"])
 
     def test_a_hardware_label_is_shown_with_its_source(self):
         with fake.serve() as (address, _):
